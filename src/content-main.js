@@ -293,12 +293,27 @@
   function findTextToolbarImageButton() {
     const root = findTextModalRoot();
     if (!root) return null;
+
+    // 策略 1：优先精确匹配当前 LOFTER 文字弹窗工具栏容器及按钮结构
+    const knownBar = root.querySelector('div[class*="cSDVDhc-EThw0HXGKoiv4g"]');
+    if (knownBar && isElementVisible(knownBar)) {
+      const items = Array.from(knownBar.children).filter((el) => el.tagName === 'DIV');
+      if (items.length > state.calibratedImgBtnIndex && items[state.calibratedImgBtnIndex]) {
+        return items[state.calibratedImgBtnIndex];
+      }
+      // 图片按钮通常带附加装饰节点（如 aria-hidden 角标/双 SVG）
+      const byExtra = items.find((el) => el.querySelectorAll('svg').length >= 2);
+      if (byExtra) return byExtra;
+    }
+
+    // 策略 2：通用启发式匹配（应对未来 CSS-Modules 哈希变动）
     const candidates = Array.from(root.querySelectorAll('div')).filter((div) => {
       if (!isElementVisible(div)) return false;
-      if (div.children.length < 8 || div.children.length > 14) return false;
+      const divChildren = Array.from(div.children).filter((c) => c.tagName === 'DIV');
+      if (divChildren.length < 8 || divChildren.length > 14) return false;
       if (div.querySelectorAll('svg').length < 8) return false;
       const rect = div.getBoundingClientRect();
-      return rect.width > 200 && rect.height >= 24 && rect.height <= 64;
+      return rect.width > 200 && rect.height >= 20 && rect.height <= 90;
     });
 
     if (candidates.length > 0) {
@@ -310,10 +325,31 @@
         return da - db;
       });
       const toolbar = candidates[0];
-      const idx = Math.min(Math.max(0, state.calibratedImgBtnIndex), toolbar.children.length - 1);
-      return toolbar.children[idx] || null;
+      const divItems = Array.from(toolbar.children).filter((c) => c.tagName === 'DIV');
+      const idx = Math.min(Math.max(0, state.calibratedImgBtnIndex), divItems.length - 1);
+      return divItems[idx] || null;
     }
     return null;
+  }
+
+  function clickToolbarButton(el) {
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const opts = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+    };
+    const inner = el.querySelector('svg') || el;
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    el.click();
+    // 若 React 点击监听绑在内部子节点且未冒泡触发，避免双发：仅在未触发时由外层兜底
+    if (inner !== el && !el.onclick) {
+      // 标准 React 根委托会自动接收 el.click() 冒泡，无需二次 click
+    }
   }
 
   function findDraftButton() {
@@ -443,6 +479,7 @@
           clearTimeout(injectTimer);
           injectTimer = null;
         }
+        appendLog(`  ↳ 已注入本地文件 (${detail.via || 'hook'})，等待图床返回…`);
       } else if (detail.ok === false) {
         settled = true;
         cleanup();
@@ -517,7 +554,7 @@
       }
 
       waiter = createUploadCallbackWaiter(iframe.contentWindow, 30000);
-      imgBtn.click();
+      clickToolbarButton(imgBtn);
 
       const res = await waiter.promise;
       if (!res || !Parser.isSafeHttpUrl(res.url)) {

@@ -1,10 +1,13 @@
 /**
  * 雷泉 LOFTER 图文发文助手 - 页面主世界桥接脚本（注入 www.lofter.com，world: "MAIN"）
  * 安全机制：
- * 1. 仅当扩展显式开启单次传图拦截窗口时，拦截 <input type="file"> 的 .click()，注入白名单位图文件（免弹系统文件框）。
+ * 1. 仅当扩展显式开启单次传图拦截窗口时，通过五路协同钩子拦截动态或静态 <input type="file"> 触发：
+ *    - HTMLElement.prototype.click / HTMLInputElement.prototype.click
+ *    - HTMLInputElement.prototype.showPicker
+ *    - EventTarget.prototype.dispatchEvent (click)
+ *    - document.body MutationObserver 捕获动态插入的 <input type="file">
  * 2. 优先使用标准 inputEl.files = dt.files 赋值，绝不永久遮蔽原型链 setter；15 秒自动超时解绑。
  * 3. 长文章 UEditor 写入前进行 DOM 白名单标签/属性净化，杜绝原始脚本或事件属性注入。
- * 4. 所有操作仅发生在当前浏览器本地标签页，不发往任何外部服务器。
  */
 (function () {
   'use strict';
@@ -16,7 +19,6 @@
   const BRIDGE_EVENT_RES = 'LSL_BRIDGE_RESPONSE';
   const BRIDGE_EVENT_INJECT = 'LSL_BRIDGE_INJECT_RESULT';
 
-  // 严格位图白名单（排除可带脚本的 svg+xml 及非 base64 DataURL）
   const BITMAP_DATA_URL_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
   const ALLOWED_TAGS = new Set(['P', 'BR', 'STRONG', 'EM', 'S', 'BLOCKQUOTE', 'IMG']);
 
@@ -44,7 +46,15 @@
     return new File([bytes], filename, { type: inferredMime, lastModified: Date.now() });
   }
 
-  function feedFileInput(inputEl, payload, win) {
+  function emitResponse(detail) {
+    window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_RES, { detail }));
+  }
+
+  function emitInjectResult(detail) {
+    window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_INJECT, { detail }));
+  }
+
+  function feedFileInput(inputEl, payload, win, via) {
     const targetWin = win || window;
     const file = dataUrlToFile(payload.dataUrl, payload.name, payload.type);
     const dt = new targetWin.DataTransfer();
@@ -52,7 +62,6 @@
 
     let usedDefineProp = false;
     try {
-      // 优先标准赋值，避免在复用节点上永久遮蔽原生 files setter
       inputEl.files = dt.files;
     } catch (_) {
       Object.defineProperty(inputEl, 'files', {
@@ -67,7 +76,6 @@
     inputEl.dispatchEvent(new targetWin.Event('change', { bubbles: true }));
 
     if (usedDefineProp) {
-      // 异步事件处理后恢复原型链，避免破坏后续手动选图
       setTimeout(() => {
         try {
           delete inputEl.files;
@@ -76,14 +84,103 @@
         }
       }, 0);
     }
+
+    emitInjectResult({ reqId: payload.reqId, ok: true, injected: true, via: via || 'click' });
   }
 
-  function emitResponse(detail) {
-    window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_RES, { detail }));
+  function consumePendingOnFileInput(inputEl, win, via) {
+    if (!pendingFilePayload) return false;
+    const payload = pendingFilePayload;
+    clearPending();
+    try {
+      feedFileInput(inputEl, payload, win || window, via);
+    } catch (err) {
+      emitInjectResult({ reqId: payload.reqId, ok: false, error: String(err), via });
+    }
+    return true;
   }
 
-  function emitInjectResult(detail) {
-    window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_INJECT, { detail }));
+  function isFileInput(el) {
+    return Boolean(el && el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file');
+  }
+
+  // 路 1 & 2：同时挂钩 HTMLElement.prototype.click（标准定义处）与 HTMLInputElement.prototype.click
+  const origHtmlElClick = HTMLElement.prototype.click;
+  HTMLElement.prototype.click = function (...args) {
+    if (pendingFilePayload && isFileInput(this)) {
+      consumePendingOnFileInput(this, window, 'HTMLElement.click');
+      return;
+    }
+    return origHtmlElClick.apply(this, args);
+  };
+
+  if (Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'click')) {
+    const origInputClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function (...args) {
+      if (pendingFilePayload && isFileInput(this)) {
+        consumePendingOnFileInput(this, window, 'HTMLInputElement.click');
+        return;
+      }
+      return origInputClick.apply(this, args);
+    };
+  }
+
+  // 路 3：挂钩 HTMLInputElement.prototype.showPicker（若浏览器支持）
+  if (typeof HTMLInputElement.prototype.showPicker === 'function') {
+    const origShowPicker = HTMLInputElement.prototype.showPicker;
+    HTMLInputElement.prototype.showPicker = function (...args) {
+      if (pendingFilePayload && isFileInput(this)) {
+        consumePendingOnFileInput(this, window, 'showPicker');
+        return;
+      }
+      return origShowPicker.apply(this, args);
+    };
+  }
+
+  // 路 4：挂钩 EventTarget.prototype.dispatchEvent，捕获通过 MouseEvent('click') 触发的文件框
+  const origDispatch = EventTarget.prototype.dispatchEvent;
+  EventTarget.prototype.dispatchEvent = function (event) {
+    if (
+      pendingFilePayload &&
+      event &&
+      event.type === 'click' &&
+      isFileInput(this)
+    ) {
+      consumePendingOnFileInput(this, window, 'dispatchEvent.click');
+      return true;
+    }
+    return origDispatch.call(this, event);
+  };
+
+  // 路 5：监听 document.body 动态插入的新 <input type="file"> 兜底（若未走上述 4 路，80ms 后自动注入）
+  function startBodyFileObserver() {
+    if (!document.body || window.__LSL_BODY_OBSERVER__) return;
+    const obs = new MutationObserver((mutations) => {
+      if (!pendingFilePayload) return;
+      for (const m of mutations) {
+        for (const node of Array.from(m.addedNodes || [])) {
+          if (!node || node.nodeType !== 1) continue;
+          const fileInput = isFileInput(node) ? node : node.querySelector && node.querySelector('input[type="file"]');
+          if (fileInput) {
+            const targetReqId = pendingFilePayload.reqId;
+            setTimeout(() => {
+              if (pendingFilePayload && pendingFilePayload.reqId === targetReqId) {
+                consumePendingOnFileInput(fileInput, window, 'MutationObserver');
+              }
+            }, 80);
+            return;
+          }
+        }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    window.__LSL_BODY_OBSERVER__ = obs;
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startBodyFileObserver, { once: true });
+  } else {
+    startBodyFileObserver();
   }
 
   /**
@@ -103,7 +200,6 @@
       }
       const tag = node.tagName.toUpperCase();
       if (!ALLOWED_TAGS.has(tag)) {
-        // 不在白名单中的标签剥离标签外壳，保留纯文本子节点（脚本/样式整块丢弃）
         if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'IFRAME' || tag === 'OBJECT' || tag === 'EMBED') {
           return null;
         }
@@ -141,22 +237,6 @@
     return container.innerHTML;
   }
 
-  const origInputClick = HTMLInputElement.prototype.click;
-  HTMLInputElement.prototype.click = function (...args) {
-    if (pendingFilePayload && this.type === 'file') {
-      const payload = pendingFilePayload;
-      clearPending();
-      try {
-        feedFileInput(this, payload, window);
-        emitInjectResult({ reqId: payload.reqId, ok: true, injected: true });
-      } catch (err) {
-        emitInjectResult({ reqId: payload.reqId, ok: false, error: String(err) });
-      }
-      return;
-    }
-    return origInputClick.apply(this, args);
-  };
-
   function findLongImageDialogIframe() {
     return (
       document.getElementById('edui40_iframe') ||
@@ -168,19 +248,12 @@
   function patchSameOriginIframe(iframeEl) {
     try {
       const win = iframeEl && iframeEl.contentWindow;
-      if (!win || !win.HTMLInputElement || win.__LSL_INPUT_PATCHED__) return;
+      if (!win || !win.HTMLElement || win.__LSL_INPUT_PATCHED__) return;
       win.__LSL_INPUT_PATCHED__ = true;
-      const orig = win.HTMLInputElement.prototype.click;
-      win.HTMLInputElement.prototype.click = function (...args) {
-        if (pendingFilePayload && this.type === 'file') {
-          const payload = pendingFilePayload;
-          clearPending();
-          try {
-            feedFileInput(this, payload, win);
-            emitInjectResult({ reqId: payload.reqId, ok: true, injected: true, inSubframe: true });
-          } catch (err) {
-            emitInjectResult({ reqId: payload.reqId, ok: false, error: String(err) });
-          }
+      const orig = win.HTMLElement.prototype.click;
+      win.HTMLElement.prototype.click = function (...args) {
+        if (pendingFilePayload && isFileInput(this)) {
+          consumePendingOnFileInput(this, win, 'subframe.HTMLElement.click');
           return;
         }
         return orig.apply(this, args);
@@ -196,6 +269,7 @@
     if (!reqId || typeof action !== 'string') return;
 
     if (action === 'ARM_FILE_UPLOAD') {
+      startBodyFileObserver();
       clearPending();
       if (typeof detail.dataUrl !== 'string' || !BITMAP_DATA_URL_RE.test(detail.dataUrl)) {
         emitResponse({ reqId, ok: false, error: '仅允许注入合法 PNG/JPG/WEBP/GIF Base64 位图' });
