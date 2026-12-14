@@ -268,6 +268,44 @@
     const { reqId, action } = detail;
     if (!reqId || typeof action !== 'string') return;
 
+    if (action === 'DROP_FILE_TO_UPLOADER') {
+      try {
+        if (typeof detail.dataUrl !== 'string' || !BITMAP_DATA_URL_RE.test(detail.dataUrl)) {
+          emitResponse({ reqId, ok: false, error: '仅允许注入合法 PNG/JPG/WEBP/GIF Base64 位图' });
+          return;
+        }
+        // 查找文字弹窗工具栏内可见的 .nw-dark-preserve 选图组件（原生绑定 onDrop: selectFileHandler）
+        const triggers = Array.from(
+          document.querySelectorAll('div.nw-dark-preserve[aria-hidden="true"], div.nw-dark-preserve')
+        ).filter((el) => el.offsetParent !== null);
+        const target = triggers[0] || null;
+        if (!target) {
+          emitResponse({ reqId, ok: false, error: '未找到可见的上传触发层 (.nw-dark-preserve)' });
+          return;
+        }
+        const file = dataUrlToFile(
+          detail.dataUrl,
+          String(detail.name || 'image.jpg'),
+          String(detail.type || 'image/jpeg')
+        );
+        const dt = new DataTransfer();
+        dt.items.add(file);
+
+        for (const evtName of ['dragenter', 'dragover', 'drop']) {
+          const evObj = new DragEvent(evtName, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer: dt,
+          });
+          target.dispatchEvent(evObj);
+        }
+        emitResponse({ reqId, ok: true, dropped: true });
+      } catch (err) {
+        emitResponse({ reqId, ok: false, error: String(err) });
+      }
+      return;
+    }
+
     if (action === 'ARM_FILE_UPLOAD') {
       startBodyFileObserver();
       clearPending();

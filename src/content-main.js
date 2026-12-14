@@ -445,14 +445,14 @@
   function createUploadCallbackWaiter(targetWin, timeoutMs) {
     let settled = false;
     let timer = null;
-    let injectTimer = null;
-    let injectedOk = false;
+    let started = false;
     let resolveFn = null;
     let rejectFn = null;
+    let startListeners = [];
 
     function cleanup() {
       if (timer) clearTimeout(timer);
-      if (injectTimer) clearTimeout(injectTimer);
+      startListeners = [];
       window.removeEventListener('message', onFrameMsg);
       window.removeEventListener(BRIDGE_EVENT_INJECT, onInjectRes);
       if (activeUploadWaiter && activeUploadWaiter.cleanup === cleanup) {
@@ -460,14 +460,29 @@
       }
     }
 
+    function markStarted(via) {
+      if (started) return;
+      started = true;
+      appendLog(`  ↳ 已触发上传 (${via})，等待图床返回…`);
+      for (const fn of startListeners) fn(true);
+      startListeners = [];
+    }
+
     function onFrameMsg(ev) {
       if (settled || !ev || ev.origin !== FRAME_ORIGIN || ev.source !== targetWin) return;
       const data = ev.data;
-      if (!data || !data.__LSL_FRAME_MSG__ || data.type !== 'UPLOAD_CALLBACK') return;
+      if (!data || !data.__LSL_FRAME_MSG__) return;
+
+      if (data.type === 'UPLOAD_STARTED' || data.type === 'UPLOAD_PROGRESS') {
+        markStarted(data.type === 'UPLOAD_STARTED' ? 'editor-image' : 'progress');
+        return;
+      }
+      if (data.type !== 'UPLOAD_CALLBACK') return;
+
       const payload = data.payload || {};
-      // 按 key 去重，避免迟到的历史上传回调串图
       if (payload.key && consumedUploadKeys.has(payload.key)) return;
       if (payload.key) consumedUploadKeys.add(payload.key);
+      markStarted('callback');
       settled = true;
       cleanup();
       resolveFn(payload);
@@ -477,12 +492,7 @@
       if (settled) return;
       const detail = (ev && ev.detail) || {};
       if (detail.ok && detail.injected) {
-        injectedOk = true;
-        if (injectTimer) {
-          clearTimeout(injectTimer);
-          injectTimer = null;
-        }
-        appendLog(`  ↳ 已注入本地文件 (${detail.via || 'hook'})，等待图床返回…`);
+        markStarted(detail.via || 'file-hook');
       } else if (detail.ok === false) {
         settled = true;
         cleanup();
@@ -496,15 +506,6 @@
       window.addEventListener('message', onFrameMsg);
       window.addEventListener(BRIDGE_EVENT_INJECT, onInjectRes);
 
-      // 若点击工具栏按钮 3.5 秒仍未触发 file input 注入，快速失败并提示校准传图按钮
-      injectTimer = setTimeout(() => {
-        if (!settled && !injectedOk) {
-          settled = true;
-          cleanup();
-          reject(new Error('点击工具栏图片按钮未触发文件上传，请点底部「校准传图按钮」重新指定'));
-        }
-      }, 3500);
-
       timer = setTimeout(() => {
         if (!settled) {
           settled = true;
@@ -513,6 +514,26 @@
         }
       }, timeoutMs || 30000);
     });
+
+    function waitStarted(ms) {
+      if (started || settled) return Promise.resolve(true);
+      return new Promise((resolve) => {
+        let done = false;
+        const t = setTimeout(() => {
+          if (!done) {
+            done = true;
+            resolve(started || settled);
+          }
+        }, ms);
+        startListeners.push(() => {
+          if (!done) {
+            done = true;
+            clearTimeout(t);
+            resolve(true);
+          }
+        });
+      });
+    }
 
     activeUploadWaiter = {
       cleanup,
@@ -524,7 +545,7 @@
       },
     };
 
-    return { promise, cleanup };
+    return { promise, cleanup, waitStarted, isStarted: () => started };
   }
 
   // ==================== 文字弹窗模式执行流 ====================
@@ -547,17 +568,45 @@
       await sleep(120);
       if (state.cancelRequested) throw new Error('已手动中止任务');
 
-      const armRes = await callBridge('ARM_FILE_UPLOAD', {
+      waiter = createUploadCallbackWaiter(iframe.contentWindow, 30000);
+
+      // 通道 A（优先）：通过官方 onDrop: selectFileHandler 零弹窗直投，避免系统文件框及“点两次”延迟
+      const dropRes = await callBridge('DROP_FILE_TO_UPLOADER', {
         name: file.name,
         type: mime,
         dataUrl,
       });
-      if (!armRes.ok) {
-        throw new Error(armRes.error || '未能启用本地图片注入通道');
+
+      let started = false;
+      if (dropRes && dropRes.ok && dropRes.dropped) {
+        started = await waiter.waitStarted(1800);
       }
 
-      waiter = createUploadCallbackWaiter(iframe.contentWindow, 30000);
-      clickToolbarButton(imgBtn);
+      // 通道 B（自动兜底）：若直投未触发入队，自动切换点击 .nw-dark-preserve + 间隔补点第二次
+      if (!started && !state.cancelRequested) {
+        const armRes = await callBridge('ARM_FILE_UPLOAD', {
+          name: file.name,
+          type: mime,
+          dataUrl,
+        });
+        if (!armRes.ok) {
+          throw new Error(armRes.error || '未能启用本地图片注入通道');
+        }
+
+        clickToolbarButton(imgBtn);
+        started = await waiter.waitStarted(600);
+
+        if (!started && !state.cancelRequested) {
+          // 实测部分情况下首次点击后需稍等再点第二次才唤醒选图，自动补点一次
+          await sleep(400);
+          clickToolbarButton(imgBtn);
+          started = await waiter.waitStarted(2800);
+        }
+
+        if (!started && !state.cancelRequested) {
+          throw new Error('直投和点击均未触发 LOFTER 上传，请确认已刷新网页并打开「文字」弹窗，或点底部「校准传图按钮」');
+        }
+      }
 
       const res = await waiter.promise;
       if (!res || !Parser.isSafeHttpUrl(res.url)) {

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "雷泉 LOFTER 图文发文助手 (leosena-lofter)",
   "short_name": "leosena-lofter",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "面向月永雷欧 × 濑名泉（レオ泉 / 狮心组）同人创作者的纯本地 LOFTER Markdown 图文发文辅助 Chrome 扩展：一键匹配本地配图、顺序静默传图、原生排版、雷泉 Tag 预设与发前自检。",
   "permissions": [
     "storage"

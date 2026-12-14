@@ -44,7 +44,11 @@
     ) {
       if (data.name === 'commandHandler' && data.command) {
         const cmd = data.command;
-        if (cmd.type === 'uploadCallback' && cmd.value) {
+        if (cmd.type === 'image' && cmd.value) {
+          postToParent('UPLOAD_STARTED', {
+            count: Array.isArray(cmd.value) ? cmd.value.length : 1,
+          });
+        } else if (cmd.type === 'uploadCallback' && cmd.value) {
           const url = String(cmd.value.url || '');
           postToParent('UPLOAD_CALLBACK', {
             key: String(cmd.value.key || ''),
