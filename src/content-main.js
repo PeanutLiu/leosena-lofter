@@ -290,23 +290,40 @@
     return null;
   }
 
+  function resolveImageUploadTrigger(btn) {
+    if (!btn) return null;
+    // LOFTER 文字弹窗的 React onClick/onDrop 真正绑在图片按钮内部的 .nw-dark-preserve 透明覆盖层上
+    if (btn.classList && btn.classList.contains('nw-dark-preserve')) {
+      return btn;
+    }
+    return btn.querySelector('.nw-dark-preserve[aria-hidden="true"], .nw-dark-preserve') || btn;
+  }
+
   function findTextToolbarImageButton() {
     const root = findTextModalRoot();
     if (!root) return null;
 
-    // 策略 1：优先精确匹配当前 LOFTER 文字弹窗工具栏容器及按钮结构
+    // 策略 0：最稳特征——LOFTER 文字弹窗工具栏里只有图片上传按钮内含 .nw-dark-preserve 透明选图触发层
     const knownBar = root.querySelector('div[class*="cSDVDhc-EThw0HXGKoiv4g"]');
     if (knownBar && isElementVisible(knownBar)) {
+      const directTrigger = knownBar.querySelector('.nw-dark-preserve[aria-hidden="true"], .nw-dark-preserve');
+      if (directTrigger && state.calibratedImgBtnIndex === 4) {
+        return directTrigger;
+      }
       const items = Array.from(knownBar.children).filter((el) => el.tagName === 'DIV');
       if (items.length > state.calibratedImgBtnIndex && items[state.calibratedImgBtnIndex]) {
-        return items[state.calibratedImgBtnIndex];
+        return resolveImageUploadTrigger(items[state.calibratedImgBtnIndex]);
       }
-      // 图片按钮通常带附加装饰节点（如 aria-hidden 角标/双 SVG）
-      const byExtra = items.find((el) => el.querySelectorAll('svg').length >= 2);
-      if (byExtra) return byExtra;
+      if (directTrigger) return directTrigger;
     }
 
-    // 策略 2：通用启发式匹配（应对未来 CSS-Modules 哈希变动）
+    // 策略 1：整个弹窗内直接定位工具栏里的 .nw-dark-preserve 选图触发层
+    const modalTrigger = root.querySelector('.nw-dark-preserve[aria-hidden="true"]');
+    if (modalTrigger && isElementVisible(modalTrigger)) {
+      return modalTrigger;
+    }
+
+    // 策略 2：通用启发式匹配（应对未来前端大改版）
     const candidates = Array.from(root.querySelectorAll('div')).filter((div) => {
       if (!isElementVisible(div)) return false;
       const divChildren = Array.from(div.children).filter((c) => c.tagName === 'DIV');
@@ -327,29 +344,15 @@
       const toolbar = candidates[0];
       const divItems = Array.from(toolbar.children).filter((c) => c.tagName === 'DIV');
       const idx = Math.min(Math.max(0, state.calibratedImgBtnIndex), divItems.length - 1);
-      return divItems[idx] || null;
+      return resolveImageUploadTrigger(divItems[idx] || null);
     }
     return null;
   }
 
   function clickToolbarButton(el) {
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const opts = {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
-    };
-    const inner = el.querySelector('svg') || el;
-    el.dispatchEvent(new MouseEvent('mousedown', opts));
-    el.dispatchEvent(new MouseEvent('mouseup', opts));
-    el.click();
-    // 若 React 点击监听绑在内部子节点且未冒泡触发，避免双发：仅在未触发时由外层兜底
-    if (inner !== el && !el.onclick) {
-      // 标准 React 根委托会自动接收 el.click() 冒泡，无需二次 click
-    }
+    const target = resolveImageUploadTrigger(el);
+    if (!target) return;
+    target.click();
   }
 
   function findDraftButton() {
