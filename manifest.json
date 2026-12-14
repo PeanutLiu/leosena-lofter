@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "雷泉 LOFTER 图文发文助手 (leosena-lofter)",
+  "short_name": "leosena-lofter",
+  "version": "1.0.0",
+  "description": "面向月永雷欧 × 濑名泉（レオ泉 / 狮心组）同人创作者的纯本地 LOFTER Markdown 图文发文辅助 Chrome 扩展：一键匹配本地配图、顺序静默传图、原生排版、雷泉 Tag 预设与发前自检。",
+  "permissions": [
+    "storage"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.lofter.com/*"
+      ],
+      "js": [
+        "src/page-bridge.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.lofter.com/*"
+      ],
+      "js": [
+        "src/md-parser.js",
+        "src/sensitive-check.js",
+        "src/content-main.js"
+      ],
+      "css": [
+        "src/drawer.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://lofter.lf127.net/lofter-admin/*"
+      ],
+      "js": [
+        "src/content-frame.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ]
+}
